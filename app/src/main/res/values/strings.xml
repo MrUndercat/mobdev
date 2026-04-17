@@ -1,3 +1,11 @@
 <resources>
     <string name="app_name">mobdev</string>
+    <string name="contacts_title">Contacts</string>
+    <string name="contacts_permission_missing">Contacts permission is not granted. Grant permission to display contacts.</string>
+    <string name="contacts_permission_request">Grant contacts permission</string>
+    <string name="contacts_empty">No contacts found.</string>
+    <string name="contacts_not_set">Not specified</string>
+    <string name="contacts_phone_value">Phone: %1$s</string>
+    <string name="contacts_email_value">Email: %1$s</string>
+    <string name="contacts_close">Close</string>
 </resources>
