@@ -16,8 +16,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
@@ -31,7 +31,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -43,6 +42,15 @@ data class ContactEntry(
     val phone: String?,
     val email: String?
 )
+
+private object UiText {
+    const val title = "Contacts"
+    const val permissionMissing = "Contacts permission is not granted. Grant permission to display contacts."
+    const val permissionRequest = "Grant contacts permission"
+    const val contactsEmpty = "No contacts found."
+    const val notSet = "Not specified"
+    const val close = "Close"
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -87,7 +95,7 @@ private fun ContactsScreen() {
             .padding(16.dp)
     ) {
         Text(
-            text = stringResource(id = R.string.contacts_title),
+            text = UiText.title,
             style = MaterialTheme.typography.headlineSmall,
             fontWeight = FontWeight.Bold,
             modifier = Modifier.padding(top = 4.dp)
@@ -123,9 +131,9 @@ private fun PermissionDeniedContent(
         modifier = Modifier.padding(top = 20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text(text = stringResource(id = R.string.contacts_permission_missing))
+        Text(text = UiText.permissionMissing)
         Button(onClick = onRequestPermission) {
-            Text(text = stringResource(id = R.string.contacts_permission_request))
+            Text(text = UiText.permissionRequest)
         }
     }
 }
@@ -137,19 +145,18 @@ private fun ContactsList(
 ) {
     if (contacts.isEmpty()) {
         Text(
-            text = stringResource(id = R.string.contacts_empty),
+            text = UiText.contactsEmpty,
             modifier = Modifier.padding(top = 20.dp)
         )
         return
     }
 
-    Column(
+    LazyColumn(
         modifier = Modifier
-            .padding(top = 12.dp)
-            .verticalScroll(rememberScrollState()),
+            .padding(top = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        contacts.forEach { contact ->
+        items(items = contacts, key = { it.id }) { contact ->
             Text(
                 text = contact.name,
                 style = MaterialTheme.typography.bodyLarge,
@@ -172,8 +179,6 @@ private fun ContactDetailsDialog(
     contact: ContactEntry,
     onDismiss: () -> Unit
 ) {
-    val fallback = stringResource(id = R.string.contacts_not_set)
-
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -182,22 +187,16 @@ private fun ContactDetailsDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = stringResource(
-                        id = R.string.contacts_phone_value,
-                        contact.phone ?: fallback
-                    )
+                    text = "Phone: ${contact.phone ?: UiText.notSet}"
                 )
                 Text(
-                    text = stringResource(
-                        id = R.string.contacts_email_value,
-                        contact.email ?: fallback
-                    )
+                    text = "Email: ${contact.email ?: UiText.notSet}"
                 )
             }
         },
         confirmButton = {
             Button(onClick = onDismiss) {
-                Text(text = stringResource(id = R.string.contacts_close))
+                Text(text = UiText.close)
             }
         }
     )
