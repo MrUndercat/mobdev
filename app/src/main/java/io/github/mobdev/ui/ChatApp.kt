@@ -52,6 +52,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import io.github.mobdev.R
 import io.github.mobdev.data.api.ChatMessage
+import io.github.mobdev.data.cache.isLocalMessage
 
 private const val BASE_URL = "https://faerytea.name/"
 
@@ -68,7 +69,11 @@ fun ChatApp(viewModel: AppViewModel) {
     }
 
     Surface(modifier = Modifier.fillMaxSize()) {
-        when {
+        Column(modifier = Modifier.fillMaxSize()) {
+            if (state.isAuthorized && !state.isOnline) {
+                OfflineBanner()
+            }
+            when {
             state.isLoading -> LoadingScreen()
             !state.isAuthorized -> LoginScreen(
                 state = state,
@@ -109,6 +114,7 @@ fun ChatApp(viewModel: AppViewModel) {
                 onImageClick = viewModel::openImage,
                 onPickImage = viewModel::sendImage
             )
+            }
         }
         state.fullScreenImagePath?.let { path ->
             ImageScreen(path = path, onClose = viewModel::closeImage)
@@ -165,6 +171,23 @@ fun ChatApp(viewModel: AppViewModel) {
         )
     }
 
+    if (state.infoMessage != null) {
+        val infoText = when (state.infoMessage) {
+            UiInfo.MessageQueued -> stringResource(id = R.string.message_queued)
+            null -> ""
+        }
+        AlertDialog(
+            onDismissRequest = viewModel::clearInfoMessage,
+            title = { Text(text = stringResource(id = R.string.messages_title)) },
+            text = { Text(text = infoText) },
+            confirmButton = {
+                TextButton(onClick = viewModel::clearInfoMessage) {
+                    Text(text = stringResource(id = R.string.ok_button))
+                }
+            }
+        )
+    }
+
     if (state.errorMessage != null) {
         val errorTitle = when (val error = state.errorMessage) {
             UiError.Network,
@@ -199,6 +222,22 @@ fun ChatApp(viewModel: AppViewModel) {
                     Text(text = stringResource(id = R.string.ok_button))
                 }
             }
+        )
+    }
+}
+
+@Composable
+private fun OfflineBanner() {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.errorContainer)
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+    ) {
+        Text(
+            text = stringResource(id = R.string.offline_banner),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onErrorContainer
         )
     }
 }
@@ -493,32 +532,44 @@ private fun MessagesScreen(
                 .padding(padding)
                 .padding(12.dp)
         ) {
-            Button(
-                onClick = onLoadMore,
-                enabled = state.canLoadMoreByChat.getOrDefault(selectedChat, true)
-            ) {
-                Text(text = stringResource(id = R.string.load_more))
-            }
-            Spacer(modifier = Modifier.height(8.dp))
-            if (messages.isEmpty()) {
-                Text(
-                    text = stringResource(id = R.string.empty_messages),
-                    modifier = Modifier.fillMaxWidth(),
-                    textAlign = TextAlign.Center
-                )
-            } else {
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+            if (messages.isNotEmpty()) {
+                Button(
+                    onClick = onLoadMore,
+                    enabled = state.canLoadMoreByChat.getOrDefault(selectedChat, true)
                 ) {
-                    items(messages, key = { it.id ?: it.time ?: it.hashCode() }) { message ->
-                        MessageItem(
-                            message = message,
-                            currentUser = state.username,
-                            onImageClick = onImageClick
+                    Text(text = stringResource(id = R.string.load_more))
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            ) {
+                when {
+                    state.isMessagesLoading && messages.isEmpty() -> {
+                        CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
+                    }
+                    messages.isEmpty() -> {
+                        Text(
+                            text = stringResource(id = R.string.empty_messages),
+                            modifier = Modifier.align(Alignment.Center),
+                            textAlign = TextAlign.Center
                         )
+                    }
+                    else -> {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(messages, key = { it.id ?: it.time ?: it.hashCode() }) { message ->
+                                MessageItem(
+                                    message = message,
+                                    currentUser = state.username,
+                                    onImageClick = onImageClick
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -571,6 +622,14 @@ private fun MessageItem(message: ChatMessage, currentUser: String?, onImageClick
             Spacer(modifier = Modifier.height(4.dp))
             message.data.text?.let { payload ->
                 Text(text = payload.text, style = MaterialTheme.typography.bodyLarge)
+            }
+            if (isLocalMessage(message)) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = stringResource(id = R.string.message_pending),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
             message.data.image?.link?.let { imagePath ->
                 Spacer(modifier = Modifier.height(8.dp))

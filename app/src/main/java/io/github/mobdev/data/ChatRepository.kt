@@ -89,7 +89,7 @@ class ChatRepository(
             to = to,
             data = MessageData(text = TextPayload(text = text))
         )
-        runApi { api.postMessage(message) }
+        runApiEmpty { api.postMessage(message) }
     }
 
     suspend fun sendImageMessage(
@@ -108,7 +108,7 @@ class ChatRepository(
         val messageBody = gson.toJson(message).toRequestBody("application/json".toMediaTypeOrNull())
         val imageBody = imageBytes.toRequestBody(normalizedMimeType.toMediaTypeOrNull())
         val imagePart = MultipartBody.Part.createFormData("picture", fileName, imageBody)
-        runApi { api.postMultipartMessage(messageBody, imagePart) }
+        runApiEmpty { api.postMultipartMessage(messageBody, imagePart) }
     }
 
     suspend fun logout() = withContext(Dispatchers.IO) {
@@ -130,6 +130,20 @@ class ChatRepository(
             if (response.isSuccessful) {
                 return response.body() ?: throw ApiException(ApiError.Unknown)
             }
+            if (response.code() == 401) throw ApiException(ApiError.Unauthorized)
+            throw ApiException(ApiError.Http(response.code()))
+        } catch (error: IOException) {
+            throw ApiException(ApiError.Network, error)
+        } catch (error: HttpException) {
+            if (error.code() == 401) throw ApiException(ApiError.Unauthorized, error)
+            throw ApiException(ApiError.Http(error.code()), error)
+        }
+    }
+
+    private suspend fun runApiEmpty(request: suspend () -> retrofit2.Response<*>) {
+        try {
+            val response = request()
+            if (response.isSuccessful) return
             if (response.code() == 401) throw ApiException(ApiError.Unauthorized)
             throw ApiException(ApiError.Http(response.code()))
         } catch (error: IOException) {

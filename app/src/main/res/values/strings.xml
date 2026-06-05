@@ -55,4 +55,7 @@
     <string name="cancel_button">Отмена</string>
     <string name="create_channel_name_required">Введите имя канала.</string>
     <string name="create_channel_message_required">Введите первое сообщение для канала.</string>
+    <string name="offline_banner">Нет сети. Показаны сохранённые данные.</string>
+    <string name="message_pending">Ожидает отправки</string>
+    <string name="message_queued">Сообщение будет отправлено при появлении сети</string>
 </resources>

@@ -11,35 +11,56 @@ import io.github.mobdev.data.ApiException
 import io.github.mobdev.data.ChatRepository
 import io.github.mobdev.data.SessionState
 import io.github.mobdev.data.api.ChatMessage
+import io.github.mobdev.data.cache.ChatCacheStore
+import io.github.mobdev.data.cache.PendingMessageStore
+import io.github.mobdev.data.cache.PendingTextMessage
+import io.github.mobdev.data.cache.isLocalMessage
+import io.github.mobdev.data.cache.localId
+import io.github.mobdev.data.cache.mergeMessages
+import io.github.mobdev.data.cache.toChatMessage
 import io.github.mobdev.data.network.ChatWebSocketClient
 import io.github.mobdev.data.network.NetworkModule
+import io.github.mobdev.data.network.NetworkMonitor
 import io.github.mobdev.data.network.TokenHolder
 import io.github.mobdev.data.session.SessionStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 private const val PAGE_SIZE = 20
+private const val PENDING_FLUSH_MAX_ATTEMPTS = 8
 
 class AppViewModel(application: Application) : AndroidViewModel(application) {
+    private val appContext = application.applicationContext
     private val tokenHolder = TokenHolder()
-    private val sessionStore = SessionStore(application.applicationContext)
+    private val sessionStore = SessionStore(appContext)
+    private val chatCacheStore = ChatCacheStore(appContext)
+    private val pendingMessageStore = PendingMessageStore(appContext)
+    private val networkMonitor = NetworkMonitor(appContext)
     private val repository = ChatRepository(
         api = NetworkModule.createApi(tokenHolder),
         sessionStore = sessionStore,
         tokenHolder = tokenHolder
     )
     private val webSocketClient = ChatWebSocketClient()
+    private val flushMutex = Mutex()
+    private var pendingFlushJob: Job? = null
 
     private val _uiState = MutableStateFlow(AppUiState())
     val uiState: StateFlow<AppUiState> = _uiState.asStateFlow()
 
     init {
         bootstrap()
+        observeNetwork()
     }
 
     fun onLoginChanged(value: String) {
@@ -77,8 +98,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             username = name
                         )
                     }
+                    restoreCachedData()
                     connectWebSocket(name)
                     refreshChannels()
+                    schedulePendingFlush()
                 }
                 .onFailure { handleLoginError(it) }
         }
@@ -110,26 +133,53 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(isChannelsLoading = true, errorMessage = null) }
             runCatching { repository.loadChannels() }
                 .onSuccess { channels ->
+                    chatCacheStore.saveChannels(channels)
                     _uiState.update {
                         it.copy(
                             channels = channels,
                             isChannelsLoading = false
                         )
                     }
+                    schedulePendingFlush()
                 }
-                .onFailure { handleRepositoryError(it) { state -> state.copy(isChannelsLoading = false) } }
+                .onFailure { error ->
+                    val cached = chatCacheStore.loadChannels()
+                    if (cached.isNotEmpty()) {
+                        _uiState.update {
+                            it.copy(
+                                channels = cached,
+                                isChannelsLoading = false
+                            )
+                        }
+                    } else {
+                        handleRepositoryError(error) { state -> state.copy(isChannelsLoading = false) }
+                    }
+                }
         }
     }
 
     fun openChat(chat: String) {
-        _uiState.update {
-            it.copy(
-                selectedChat = chat,
-                errorMessage = null
-            )
-        }
-        if (uiState.value.messagesByChat[chat].isNullOrEmpty()) {
-            loadMessages(chat, reset = true)
+        viewModelScope.launch {
+            val cached = chatCacheStore.loadMessages(chat)
+            val current = uiState.value.messagesByChat[chat]
+            val messages = when {
+                !current.isNullOrEmpty() -> current
+                cached.isNotEmpty() -> cached
+                else -> emptyList()
+            }
+            _uiState.update {
+                it.copy(
+                    selectedChat = chat,
+                    errorMessage = null,
+                    messagesByChat = if (messages.isNotEmpty()) {
+                        it.messagesByChat + (chat to messages)
+                    } else {
+                        it.messagesByChat
+                    }
+                )
+            }
+            schedulePendingFlush()
+            loadMessages(chat, reset = messages.isEmpty())
         }
     }
 
@@ -157,13 +207,24 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val username = state.username ?: return
         if (text.isBlank()) return
         viewModelScope.launch {
+            if (!networkMonitor.isCurrentlyOnline()) {
+                queueTextMessage(from = username, to = chat, text = text)
+                return@launch
+            }
             _uiState.update { it.copy(isSending = true) }
             runCatching { repository.sendTextMessage(from = username, to = chat, text = text) }
                 .onSuccess {
                     _uiState.update { it.copy(isSending = false, outgoingText = "") }
                     loadMessages(chat = chat, reset = true)
                 }
-                .onFailure { handleRepositoryError(it) { stateCopy -> stateCopy.copy(isSending = false) } }
+                .onFailure { error ->
+                    if ((error as? ApiException)?.error == ApiError.Network) {
+                        queueTextMessage(from = username, to = chat, text = text)
+                        _uiState.update { it.copy(isSending = false) }
+                    } else {
+                        handleRepositoryError(error) { stateCopy -> stateCopy.copy(isSending = false) }
+                    }
+                }
         }
     }
 
@@ -171,6 +232,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val state = uiState.value
         val chat = state.selectedChat ?: return
         val username = state.username ?: return
+        if (!networkMonitor.isCurrentlyOnline()) {
+            _uiState.update { it.copy(errorMessage = UiError.PhotoNetwork) }
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(isSending = true, errorMessage = null) }
             runCatching {
@@ -216,13 +281,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repository.logout()
             webSocketClient.disconnect()
+            chatCacheStore.clear()
+            pendingMessageStore.clear()
             _uiState.update {
                 it.copy(
                     isAuthorized = false,
                     selectedChat = null,
                     messagesByChat = emptyMap(),
                     channels = emptyList(),
-                    fullScreenImagePath = null
+                    fullScreenImagePath = null,
+                    pendingMessageCount = 0
                 )
             }
         }
@@ -230,6 +298,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearError() {
         _uiState.update { it.copy(errorMessage = null) }
+    }
+
+    fun clearInfoMessage() {
+        _uiState.update { it.copy(infoMessage = null) }
     }
 
     fun clearLoginError() {
@@ -277,6 +349,22 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
         val channelName = if (rawName.endsWith("@channel")) rawName else "$rawName@channel"
         viewModelScope.launch {
+            if (!networkMonitor.isCurrentlyOnline()) {
+                queueTextMessage(from = username, to = channelName, text = message)
+                _uiState.update {
+                    val channels = if (channelName in it.channels) it.channels else (it.channels + channelName).sorted()
+                    it.copy(
+                        channels = channels,
+                        selectedChat = channelName,
+                        createChannelNameInput = "",
+                        createChannelFirstMessageInput = "",
+                        isCreateChannelDialogVisible = false,
+                        infoMessage = UiInfo.MessageQueued
+                    )
+                }
+                chatCacheStore.saveChannels(uiState.value.channels)
+                return@launch
+            }
             _uiState.update { it.copy(isSending = true) }
             runCatching { repository.sendTextMessage(from = username, to = channelName, text = message) }
                 .onSuccess {
@@ -291,9 +379,29 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             isCreateChannelDialogVisible = false
                         )
                     }
+                    chatCacheStore.saveChannels(uiState.value.channels)
                     loadMessages(channelName, reset = true)
                 }
-                .onFailure { handleRepositoryError(it) { stateCopy -> stateCopy.copy(isSending = false) } }
+                .onFailure { error ->
+                    if ((error as? ApiException)?.error == ApiError.Network) {
+                        queueTextMessage(from = username, to = channelName, text = message)
+                        _uiState.update {
+                            val channels = if (channelName in it.channels) it.channels else (it.channels + channelName).sorted()
+                            it.copy(
+                                isSending = false,
+                                channels = channels,
+                                selectedChat = channelName,
+                                createChannelNameInput = "",
+                                createChannelFirstMessageInput = "",
+                                isCreateChannelDialogVisible = false,
+                                infoMessage = UiInfo.MessageQueued
+                            )
+                        }
+                        chatCacheStore.saveChannels(uiState.value.channels)
+                    } else {
+                        handleRepositoryError(error) { stateCopy -> stateCopy.copy(isSending = false) }
+                    }
+                }
         }
     }
 
@@ -346,8 +454,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         username = name
                     )
                 }
+                restoreCachedData()
                 connectWebSocket(name)
                 refreshChannels()
+                schedulePendingFlush()
             }
             .onFailure {
                 _uiState.update {
@@ -375,16 +485,40 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     reverse = reverse
                 )
             }.onSuccess { incoming ->
+                var merged = emptyList<ChatMessage>()
                 _uiState.update { state ->
-                    val current = if (reset) emptyList() else state.messagesByChat[chat].orEmpty()
-                    val merged = if (reverse) incoming + current else current + incoming
+                    val current = if (reset) {
+                        state.messagesByChat[chat].orEmpty().filter(::isLocalMessage)
+                    } else {
+                        state.messagesByChat[chat].orEmpty()
+                    }
+                    merged = mergeMessages(current, incoming, prepend = reverse)
                     state.copy(
                         isMessagesLoading = false,
-                        messagesByChat = state.messagesByChat + (chat to merged.distinctBy { it.id }),
+                        messagesByChat = state.messagesByChat + (chat to merged),
                         canLoadMoreByChat = state.canLoadMoreByChat + (chat to (incoming.size >= PAGE_SIZE))
                     )
                 }
-            }.onFailure { handleRepositoryError(it) { state -> state.copy(isMessagesLoading = false) } }
+                chatCacheStore.saveMessages(chat, merged.filterNot(::isLocalMessage))
+                schedulePendingFlush()
+            }.onFailure { error ->
+                val cached = chatCacheStore.loadMessages(chat)
+                if (cached.isNotEmpty()) {
+                    _uiState.update { state ->
+                        val pending = state.messagesByChat[chat].orEmpty().filter(::isLocalMessage)
+                        state.copy(
+                            isMessagesLoading = false,
+                            messagesByChat = state.messagesByChat + (chat to mergeMessages(cached, pending))
+                        )
+                    }
+                } else {
+                    _uiState.update { it.copy(isMessagesLoading = false) }
+                    val isNetworkError = (error as? ApiException)?.error == ApiError.Network
+                    if (!isNetworkError) {
+                        handleRepositoryError(error) { state -> state.copy(isMessagesLoading = false) }
+                    }
+                }
+            }
         }
     }
 
@@ -431,16 +565,163 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             username = username,
             token = token
         ) { message ->
-            val chatName = message.to
-            _uiState.update { state ->
-                val existing = state.messagesByChat[chatName].orEmpty()
-                val updatedMessages = (existing + message).distinctBy { it.id ?: "${it.from}-${it.time}" }
-                val updatedChannels = if (chatName in state.channels) state.channels else (state.channels + chatName).sorted()
-                state.copy(
-                    channels = updatedChannels,
-                    messagesByChat = state.messagesByChat + (chatName to updatedMessages)
-                )
+            viewModelScope.launch {
+                val chatName = message.to
+                var updatedMessages = emptyList<ChatMessage>()
+                var updatedChannels = emptyList<String>()
+                _uiState.update { state ->
+                    val existing = state.messagesByChat[chatName].orEmpty()
+                    updatedChannels = if (chatName in state.channels) {
+                        state.channels
+                    } else {
+                        (state.channels + chatName).sorted()
+                    }
+                    updatedMessages = mergeMessages(existing, listOf(message))
+                    state.copy(
+                        channels = updatedChannels,
+                        messagesByChat = state.messagesByChat + (chatName to updatedMessages)
+                    )
+                }
+                chatCacheStore.saveMessages(chatName, updatedMessages.filterNot(::isLocalMessage))
+                chatCacheStore.saveChannels(updatedChannels)
             }
+        }
+    }
+
+    private fun observeNetwork() {
+        viewModelScope.launch {
+            networkMonitor.isOnline.collect { online ->
+                _uiState.update { it.copy(isOnline = online) }
+                if (online && uiState.value.isAuthorized) {
+                    syncWhenOnline()
+                }
+            }
+        }
+    }
+
+    private fun schedulePendingFlush() {
+        if (uiState.value.pendingMessageCount == 0) return
+        pendingFlushJob?.cancel()
+        pendingFlushJob = viewModelScope.launch {
+            repeat(PENDING_FLUSH_MAX_ATTEMPTS) { attempt ->
+                if (!isActive || uiState.value.pendingMessageCount == 0) return@launch
+                if (uiState.value.isAuthorized && networkMonitor.isCurrentlyOnline()) {
+                    flushPendingMessages()
+                    if (uiState.value.pendingMessageCount == 0) return@launch
+                }
+                delay(if (attempt == 0) 1_000L else 4_000L)
+            }
+        }
+    }
+
+    private suspend fun restoreCachedData() {
+        val cachedChannels = chatCacheStore.loadChannels()
+        val cachedMessages = chatCacheStore.loadAllMessages()
+        val pending = pendingMessageStore.loadAll()
+        val messagesWithPending = applyPendingMessages(cachedMessages, pending)
+        _uiState.update { state ->
+            state.copy(
+                channels = cachedChannels.ifEmpty { state.channels },
+                messagesByChat = messagesWithPending.ifEmpty { state.messagesByChat },
+                pendingMessageCount = pending.size
+            )
+        }
+    }
+
+    private suspend fun syncWhenOnline() {
+        delay(500)
+        uiState.value.username?.let { connectWebSocket(it) }
+        flushPendingMessages()
+        if (!uiState.value.isChannelsLoading) {
+            refreshChannels()
+        }
+        uiState.value.selectedChat?.let { chat ->
+            loadMessages(chat, reset = false)
+        }
+        schedulePendingFlush()
+    }
+
+    private suspend fun flushPendingMessages() {
+        flushMutex.withLock {
+            val pending = pendingMessageStore.loadAll()
+            if (pending.isEmpty()) {
+                reconcilePendingUi(emptyList())
+                return
+            }
+            val affectedChats = mutableSetOf<String>()
+            for (message in pending) {
+                val result = runCatching {
+                    repository.sendTextMessage(from = message.from, to = message.to, text = message.text)
+                }
+                if (result.isSuccess) {
+                    pendingMessageStore.remove(message.localId)
+                    removeLocalMessage(message.to, message.localId)
+                    affectedChats += message.to
+                }
+            }
+            val remaining = pendingMessageStore.loadAll()
+            reconcilePendingUi(remaining)
+            if (affectedChats.isNotEmpty()) {
+                affectedChats.forEach { chat ->
+                    loadMessages(chat, reset = false)
+                }
+            }
+        }
+    }
+
+    private suspend fun reconcilePendingUi(pending: List<PendingTextMessage>) {
+        val pendingIds = pending.map { localId(it.localId) }.toSet()
+        _uiState.update { state ->
+            val updatedMessages = state.messagesByChat.mapValues { (_, messages) ->
+                messages.filter { message ->
+                    !isLocalMessage(message) || message.id in pendingIds
+                }
+            }
+            state.copy(
+                messagesByChat = updatedMessages,
+                pendingMessageCount = pending.size
+            )
+        }
+    }
+
+    private suspend fun queueTextMessage(from: String, to: String, text: String) {
+        val pending = PendingTextMessage.create(from = from, to = to, text = text)
+        pendingMessageStore.enqueue(pending)
+        val optimistic = pending.toChatMessage()
+        var updatedMessages = emptyList<ChatMessage>()
+        _uiState.update { state ->
+            val existing = state.messagesByChat[to].orEmpty()
+            updatedMessages = mergeMessages(existing, listOf(optimistic))
+            state.copy(
+                outgoingText = if (state.selectedChat == to) "" else state.outgoingText,
+                pendingMessageCount = state.pendingMessageCount + 1,
+                infoMessage = UiInfo.MessageQueued,
+                messagesByChat = state.messagesByChat + (to to updatedMessages)
+            )
+        }
+        chatCacheStore.saveMessages(to, updatedMessages.filterNot(::isLocalMessage))
+        schedulePendingFlush()
+    }
+
+    private suspend fun removeLocalMessage(chat: String, localMessageId: String) {
+        var updatedMessages = emptyList<ChatMessage>()
+        _uiState.update { state ->
+            updatedMessages = state.messagesByChat[chat].orEmpty()
+                .filterNot { it.id == localId(localMessageId) }
+            state.copy(messagesByChat = state.messagesByChat + (chat to updatedMessages))
+        }
+        chatCacheStore.saveMessages(chat, updatedMessages.filterNot(::isLocalMessage))
+    }
+
+    private fun applyPendingMessages(
+        messagesByChat: Map<String, List<ChatMessage>>,
+        pending: List<PendingTextMessage>
+    ): Map<String, List<ChatMessage>> {
+        if (pending.isEmpty()) return messagesByChat
+        return pending.fold(messagesByChat) { acc, message ->
+            val chat = message.to
+            val existing = acc[chat].orEmpty()
+            acc + (chat to mergeMessages(existing, listOf(message.toChatMessage())))
         }
     }
 
@@ -486,6 +767,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
 data class AppUiState(
     val isLoading: Boolean = false,
+    val isOnline: Boolean = true,
     val isAuthorized: Boolean = false,
     val loginInput: String = "",
     val passwordInput: String = "",
@@ -507,8 +789,14 @@ data class AppUiState(
     val createChannelNameInput: String = "",
     val createChannelFirstMessageInput: String = "",
     val fullScreenImagePath: String? = null,
-    val errorMessage: UiError? = null
+    val pendingMessageCount: Int = 0,
+    val errorMessage: UiError? = null,
+    val infoMessage: UiInfo? = null
 )
+
+sealed interface UiInfo {
+    data object MessageQueued : UiInfo
+}
 
 enum class LoginError {
     InvalidCredentials,
